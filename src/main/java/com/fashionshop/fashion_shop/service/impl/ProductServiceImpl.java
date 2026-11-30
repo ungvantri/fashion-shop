@@ -6,17 +6,17 @@ import com.fashionshop.fashion_shop.dto.request.ProductVariantRequest;
 import com.fashionshop.fashion_shop.dto.response.PageResponse;
 import com.fashionshop.fashion_shop.dto.response.ProductImportResponse;
 import com.fashionshop.fashion_shop.dto.response.ProductResponse;
-import com.fashionshop.fashion_shop.document.ProductDocument;
 import com.fashionshop.fashion_shop.entity.Brand;
 import com.fashionshop.fashion_shop.entity.Category;
 import com.fashionshop.fashion_shop.entity.Product;
 import com.fashionshop.fashion_shop.entity.ProductVariant;
+import com.fashionshop.fashion_shop.event.ProductSyncDomainEvent;
+import com.fashionshop.fashion_shop.event.SyncAction;
 import com.fashionshop.fashion_shop.exception.ResourceNotFoundException;
 import com.fashionshop.fashion_shop.mapper.ProductMapper;
 import com.fashionshop.fashion_shop.mapper.ProductVariantMapper;
 import com.fashionshop.fashion_shop.repository.BrandRepository;
 import com.fashionshop.fashion_shop.repository.CategoryRepository;
-import com.fashionshop.fashion_shop.repository.ProductElasticsearchRepository;
 import com.fashionshop.fashion_shop.repository.ProductRepository;
 import com.fashionshop.fashion_shop.repository.ProductVariantRepository;
 import com.fashionshop.fashion_shop.service.FileStorageService;
@@ -28,6 +28,7 @@ import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.CachePut;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.cache.annotation.Caching;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -63,7 +64,7 @@ public class ProductServiceImpl implements ProductService {
     private FileStorageService fileStorageService;
 
     @Autowired
-    private ProductElasticsearchRepository productElasticsearchRepository;
+    private ApplicationEventPublisher eventPublisher;
 
     @Override
     public PageResponse<ProductResponse> getProducts(String search, Long categoryId, String season, Boolean isActive, Integer page, Integer size) {
@@ -104,12 +105,8 @@ public class ProductServiceImpl implements ProductService {
         }
         Product saved = productRepository.save(product);
 
-        // Đồng bộ sang Elasticsearch
-        try {
-            productElasticsearchRepository.save(buildProductDocument(saved));
-        } catch (Exception e) {
-            log.warn("Không thể index Product ID={} vào Elasticsearch: {}", saved.getId(), e.getMessage());
-        }
+        // Bắn Domain Event đồng bộ sang Elasticsearch qua Kafka (sau khi DB commit)
+        eventPublisher.publishEvent(new ProductSyncDomainEvent(this, saved.getId(), SyncAction.CREATE));
 
         return productMapper.toDto(saved);
     }
@@ -174,12 +171,8 @@ public class ProductServiceImpl implements ProductService {
         product.setBrand(brand);
         productRepository.save(product);
 
-        // Đồng bộ sang Elasticsearch
-        try {
-            productElasticsearchRepository.save(buildProductDocument(product));
-        } catch (Exception e) {
-            log.warn("Không thể cập nhật Product ID={} trong Elasticsearch: {}", product.getId(), e.getMessage());
-        }
+        // Bắn Domain Event đồng bộ sang Elasticsearch qua Kafka (sau khi DB commit)
+        eventPublisher.publishEvent(new ProductSyncDomainEvent(this, product.getId(), SyncAction.UPDATE));
 
         return productMapper.toDto(product);
     }
@@ -192,15 +185,8 @@ public class ProductServiceImpl implements ProductService {
         product.setIsActive(isActive);
         productRepository.save(product);
 
-        // Đồng bộ trạng thái sang Elasticsearch
-        try {
-            productElasticsearchRepository.findById(product.getId()).ifPresent(doc -> {
-                doc.setIsActive(isActive);
-                productElasticsearchRepository.save(doc);
-            });
-        } catch (Exception e) {
-            log.warn("Không thể cập nhật trạng thái Product ID={} trong Elasticsearch: {}", product.getId(), e.getMessage());
-        }
+        // Bắn Domain Event đồng bộ trạng thái sang Elasticsearch qua Kafka (sau khi DB commit)
+        eventPublisher.publishEvent(new ProductSyncDomainEvent(this, product.getId(), SyncAction.STATUS_CHANGE, isActive));
 
         return productMapper.toDto(product);
     }
@@ -347,6 +333,13 @@ public class ProductServiceImpl implements ProductService {
             productRepository.saveAll(batchChunk);
             productRepository.flush();
             totalProductsSaved += batchChunk.size();
+
+            // Bắn Domain Event đồng bộ từng sản phẩm sang Elasticsearch qua Kafka
+            for (Product p : batchChunk) {
+                if (p.getId() != null) {
+                    eventPublisher.publishEvent(new ProductSyncDomainEvent(this, p.getId(), SyncAction.CREATE));
+                }
+            }
         }
 
         return ProductImportResponse.builder()
@@ -354,65 +347,6 @@ public class ProductServiceImpl implements ProductService {
                 .totalProducts(totalProductsSaved)
                 .totalVariants(totalVariants)
                 .errors(errors)
-                .build();
-    }
-
-    // ─── Helper Methods ────────────────────────────────────────────────────────
-
-    private ProductDocument buildProductDocument(Product product) {
-        List<ProductVariant> variants = product.getVariants() != null ? product.getVariants() : List.of();
-
-        java.util.Set<String> colors = variants.stream()
-                .map(ProductVariant::getColor)
-                .filter(java.util.Objects::nonNull)
-                .collect(java.util.stream.Collectors.toSet());
-
-        java.util.Set<String> sizes = variants.stream()
-                .map(ProductVariant::getSize)
-                .filter(java.util.Objects::nonNull)
-                .collect(java.util.stream.Collectors.toSet());
-
-        java.math.BigDecimal minPrice = variants.stream()
-                .map(ProductVariant::getRetailPrice)
-                .filter(java.util.Objects::nonNull)
-                .min(java.util.Comparator.naturalOrder())
-                .orElse(java.math.BigDecimal.ZERO);
-
-        java.math.BigDecimal maxPrice = variants.stream()
-                .map(ProductVariant::getRetailPrice)
-                .filter(java.util.Objects::nonNull)
-                .max(java.util.Comparator.naturalOrder())
-                .orElse(java.math.BigDecimal.ZERO);
-
-        List<ProductDocument.VariantDocument> variantDocs = variants.stream()
-                .map(v -> ProductDocument.VariantDocument.builder()
-                        .id(v.getId())
-                        .sku(v.getSku())
-                        .barcode(v.getBarcode())
-                        .size(v.getSize())
-                        .color(v.getColor())
-                        .costPrice(v.getCostPrice())
-                        .retailPrice(v.getRetailPrice())
-                        .imageUrl(v.getImageUrl())
-                        .build())
-                .toList();
-
-        return ProductDocument.builder()
-                .id(product.getId())
-                .code(product.getCode())
-                .name(product.getName())
-                .season(product.getSeason())
-                .isActive(product.getIsActive())
-                .description(product.getDescription())
-                .categoryId(product.getCategory() != null ? product.getCategory().getId() : null)
-                .categoryName(product.getCategory() != null ? product.getCategory().getName() : null)
-                .brandId(product.getBrand() != null ? product.getBrand().getId() : null)
-                .brandName(product.getBrand() != null ? product.getBrand().getName() : null)
-                .colors(colors)
-                .sizes(sizes)
-                .minPrice(minPrice)
-                .maxPrice(maxPrice)
-                .variants(variantDocs)
                 .build();
     }
 }

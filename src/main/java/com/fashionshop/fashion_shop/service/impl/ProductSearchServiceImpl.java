@@ -53,7 +53,13 @@ public class ProductSearchServiceImpl implements ProductSearchService {
     ) {
         int validPageSize = (pageSize != null && pageSize > 0) ? pageSize : 20;
         int validPageIndex = Math.max(0, pageIndex);
-        Pageable pageable = PageRequest.of(validPageIndex, validPageSize, Sort.by("id").descending());
+        boolean hasKeyword = (keyword != null && !keyword.isBlank());
+
+        // Nếu có keyword thì ưu tiên độ liên quan (_score) rồi mới đến id, nếu không có keyword thì sort theo id giảm dần
+        Pageable esPageable = hasKeyword
+                ? PageRequest.of(validPageIndex, validPageSize, Sort.by(Sort.Order.desc("_score"), Sort.Order.desc("id")))
+                : PageRequest.of(validPageIndex, validPageSize, Sort.by("id").descending());
+        Pageable dbPageable = PageRequest.of(validPageIndex, validPageSize, Sort.by("id").descending());
 
         try {
             BoolQuery.Builder boolQuery = new BoolQuery.Builder();
@@ -62,7 +68,7 @@ public class ProductSearchServiceImpl implements ProductSearchService {
             boolQuery.filter(f -> f.term(t -> t.field("isActive").value(true)));
 
             // 1. Tìm kiếm Full-Text mờ (Fuzzy Search) trên Tên, Mã sản phẩm, Mô tả
-            if (keyword != null && !keyword.isBlank()) {
+            if (hasKeyword) {
                 String cleanKeyword = keyword.trim();
                 boolQuery.must(m -> m.multiMatch(mm -> mm
                         .query(cleanKeyword)
@@ -91,28 +97,23 @@ public class ProductSearchServiceImpl implements ProductSearchService {
                 boolQuery.filter(f -> f.term(t -> t.field("sizes").value(size.trim())));
             }
 
-            // 6. Lọc theo Khoảng giá bán (minPrice, maxPrice)
+            // 6. Lọc theo Khoảng giá bán giao nhau giữa [minPrice, maxPrice] của sản phẩm và khoảng tìm kiếm
             if (minPrice != null && maxPrice != null) {
                 final double minVal = minPrice.doubleValue();
                 final double maxVal = maxPrice.doubleValue();
-                boolQuery.filter(f -> f.range(r -> r
-                        .number(n -> n.field("minPrice").gte(minVal).lte(maxVal))
-                ));
+                boolQuery.filter(f -> f.range(r -> r.number(n -> n.field("minPrice").lte(maxVal))));
+                boolQuery.filter(f -> f.range(r -> r.number(n -> n.field("maxPrice").gte(minVal))));
             } else if (minPrice != null) {
                 final double minVal = minPrice.doubleValue();
-                boolQuery.filter(f -> f.range(r -> r
-                        .number(n -> n.field("minPrice").gte(minVal))
-                ));
+                boolQuery.filter(f -> f.range(r -> r.number(n -> n.field("maxPrice").gte(minVal))));
             } else if (maxPrice != null) {
                 final double maxVal = maxPrice.doubleValue();
-                boolQuery.filter(f -> f.range(r -> r
-                        .number(n -> n.field("minPrice").lte(maxVal))
-                ));
+                boolQuery.filter(f -> f.range(r -> r.number(n -> n.field("minPrice").lte(maxVal))));
             }
 
             NativeQuery nativeQuery = NativeQuery.builder()
                     .withQuery(Query.of(q -> q.bool(boolQuery.build())))
-                    .withPageable(pageable)
+                    .withPageable(esPageable)
                     .build();
 
             SearchHits<ProductDocument> searchHits = elasticsearchOperations.search(nativeQuery, ProductDocument.class);
@@ -137,7 +138,7 @@ public class ProductSearchServiceImpl implements ProductSearchService {
 
         } catch (Exception e) {
             log.warn("Không thể tìm kiếm từ Elasticsearch ({}). Tự động fallback về cơ sở dữ liệu MySQL.", e.getMessage());
-            Page<Product> fallbackPage = productRepository.findByFilters(keyword, categoryId, null, true, pageable);
+            Page<Product> fallbackPage = productRepository.findByFilters(keyword, categoryId, null, true, dbPageable);
             return PageResponse.<ProductResponse>builder()
                     .items(productMapper.toListDto(fallbackPage.getContent()))
                     .currentPage(fallbackPage.getNumber() + 1)

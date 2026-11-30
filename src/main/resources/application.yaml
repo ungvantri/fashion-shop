@@ -19,6 +19,20 @@ spring:
           order_updates: true
   elasticsearch:
     uris: http://localhost:9200
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: all
+      retries: 3
+    consumer:
+      group-id: fashion-shop-es-sync-group
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: "*"
   data:
     redis:
       host: localhost
@@ -29,6 +43,12 @@ spring:
     redis:
       time-to-live: 3600000
       cache-null-values: false
+
+app:
+  kafka:
+    topics:
+      product-sync: product-sync-topic
+      customer-sync: customer-sync-topic
 
 springdoc:
   swagger-ui:

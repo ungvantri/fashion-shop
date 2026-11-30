@@ -8,10 +8,11 @@ import com.fashionshop.fashion_shop.dto.response.CustomerResponse;
 import com.fashionshop.fashion_shop.dto.response.PageResponse;
 import com.fashionshop.fashion_shop.entity.Customer;
 import com.fashionshop.fashion_shop.entity.CustomerTier;
+import com.fashionshop.fashion_shop.event.CustomerSyncDomainEvent;
+import com.fashionshop.fashion_shop.event.SyncAction;
 import com.fashionshop.fashion_shop.exception.ConflictException;
 import com.fashionshop.fashion_shop.exception.ResourceNotFoundException;
 import com.fashionshop.fashion_shop.mapper.CustomerMapper;
-import com.fashionshop.fashion_shop.repository.CustomerElasticsearchRepository;
 import com.fashionshop.fashion_shop.repository.CustomerRepository;
 import com.fashionshop.fashion_shop.repository.CustomerTierRepository;
 import com.fashionshop.fashion_shop.service.CustomerService;
@@ -19,6 +20,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -50,7 +52,7 @@ public class CustomerServiceImpl implements CustomerService {
     private ElasticsearchOperations elasticsearchOperations;
 
     @Autowired
-    private CustomerElasticsearchRepository customerElasticsearchRepository;
+    private ApplicationEventPublisher eventPublisher;
 
     @Override
     public PageResponse<CustomerResponse> getCustomers(String search, Long tierId, Integer page, Integer size) {
@@ -89,14 +91,22 @@ public class CustomerServiceImpl implements CustomerService {
             boolQuery.filter(f -> f.term(t -> t.field("tierId").value(tierId)));
         }
 
-        // Fuzzy multi-match trên fullName và phone với vietnamese analyzer
+        // Tìm kiếm theo Tên khách hàng (fuzzy + vietnamese) và Số điện thoại (wildcard)
         if (search != null && !search.isBlank()) {
             String cleanSearch = search.trim();
-            boolQuery.must(m -> m.multiMatch(mm -> mm
-                    .query(cleanSearch)
-                    .fields("fullName^2", "phone", "email")
-                    .fuzziness("AUTO")
-            ));
+            boolQuery.must(m -> m.bool(b -> {
+                b.should(s -> s.multiMatch(mm -> mm
+                        .query(cleanSearch)
+                        .fields("fullName^2")
+                        .fuzziness("AUTO")
+                ));
+                b.should(s -> s.wildcard(w -> w
+                        .field("phone")
+                        .value("*" + cleanSearch + "*")
+                ));
+                b.minimumShouldMatch("1");
+                return b;
+            }));
         }
 
         NativeQuery nativeQuery = NativeQuery.builder()
@@ -150,30 +160,13 @@ public class CustomerServiceImpl implements CustomerService {
 
         Customer saved = customerRepository.save(customer);
 
-        // Đồng bộ sang Elasticsearch
-        try {
-            customerElasticsearchRepository.save(buildCustomerDocument(saved));
-        } catch (Exception e) {
-            log.warn("Không thể index Customer ID={} vào Elasticsearch: {}", saved.getId(), e.getMessage());
-        }
+        // Bắn Domain Event đồng bộ sang Elasticsearch qua Kafka (sau khi DB commit)
+        eventPublisher.publishEvent(new CustomerSyncDomainEvent(this, saved.getId(), SyncAction.CREATE));
 
         return customerMapper.toDto(saved);
     }
 
     // ─── Helper Methods ────────────────────────────────────────────────────────
-
-    private CustomerDocument buildCustomerDocument(Customer customer) {
-        return CustomerDocument.builder()
-                .id(customer.getId())
-                .fullName(customer.getFullName())
-                .phone(customer.getPhone())
-                .tierId(customer.getTier() != null ? customer.getTier().getId() : null)
-                .tierName(customer.getTier() != null ? customer.getTier().getTierName() : null)
-                .totalSpent(customer.getTotalSpent() != null ? customer.getTotalSpent().doubleValue() : 0.0)
-                .currentPoints(customer.getCurrentPoints())
-                .isActive(true)
-                .build();
-    }
 
     private CustomerResponse toCustomerResponse(CustomerDocument doc) {
         return CustomerResponse.builder()
